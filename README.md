@@ -36,9 +36,23 @@
 | 位置 | 改动 |
 |---|---|
 | `PageDownloadInstall.LoaderInit` | 把「抛异常的 LoaderTask」替换为真实的 `ModDownload.DlClientListLoader` |
-| `ModModpack.ModpackInstall` | 把方法开头的「提示 + 立即返回」拦截闸门改为 `nop` |
+| `ModModpack.ModpackInstall` | 重建两个被编译器删空的重载：无参入口恢复「选文件 → 安装」，3 参重载恢复完整的 `Select Case PackType` 分发，接回全部 7 个 `InstallPack*` 安装器 |
 
-修改采用**原地等长替换**，文件大小不变，不影响 PCL 的其它任何功能。
+- 下载页仍是**原地等长替换**；
+- 整合包修复在 PE 文件中**新增一个节**存放重建的方法体，并重定向方法 RVA。文件会增大约 2 KB，所有原有 RVA 不变，不影响重定位表、资源与 PCL 其它功能。
+
+> ⚠️ 旧版补丁只把整合包入口的「拦截闸门」改成 `nop`，但那段代码本身已被编译器判定为不可达而删除，`Select Case` 分发从未被恢复 —— 也就是说**压缩包/整合包下载此前一直是坏的**。本版才真正修好。
+
+### 验证情况
+
+本版重建逻辑已通过：
+
+- Mono.Cecil 重新解析：IL 指令、`switch` 的 10 个目标、异常处理表 3 个子句边界、`leave` 目标、全部元数据 token 均正确；
+- 与官方 `ModModpack.vb` 源码逐行核对：`Select Case PackType` 的 7 路映射与参数完全一致；
+- 真实启动 PCL：进程稳定存活、`responding=True`、无崩溃转储 —— 新增 PE 节被 Windows 加载器接受，手写 IL 合法；
+- 从发布 ZIP 解压后端到端复跑：输出与已验证产物逐字节一致，且重复运行幂等。
+
+> 自动化的 IL/启动验证无法覆盖「点击按钮后的图形界面交互」。建议你在自己电脑上用任意一个 `.zip` 整合包点一次「安装整合包」做最终确认（下载页 → 整合包安装，或拖 zip 进 PCL，或「手动安装整合包」按钮）。
 
 ---
 
@@ -87,7 +101,7 @@ Get-ChildItem -LiteralPath 'C:\PCL-patch' -Recurse -File | Unblock-File
 
 ```
 [OK] 复核：下载页已接回真实加载器
-[OK] 复核：整合包安装已解锁
+[OK] 复核：整合包安装分发已恢复
 ```
 
 然后重新打开 PCL → 左侧「下载」→ 应该能看到版本列表。
@@ -142,7 +156,8 @@ PCL-patch\
   ├─ Patch-PCL.ps1
   └─ tools\
        ├─ Mono.Cecil.dll
-       └─ patchcode.b64
+       ├─ patchcode.b64
+       └─ Rebuild-Modpack.ps1
 ```
 </details>
 
@@ -172,7 +187,7 @@ PCL-patch\
 <summary><b>杀毒软件报警</b></summary>
 
 工具需要改写 exe 字节，属于启发式误报。添加信任即可。
-修改是原地等长的，文件大小不变。
+修改是原地等长的，文件会略微增大（新增一个 PE 节）。
 </details>
 
 <details>
@@ -199,7 +214,8 @@ PCL-patch\
 | 状态 | SHA256 |
 |---|---|
 | 官方原版（备份） | `6B6E1260CB5A1D6A303855F1C60CAB3D0BC1AEBBA7E40A964180188B271E7386` |
-| 补丁后 | `5992425A0ECD39ABB8A5FD8F96BCB5AE3BB5A132ABFB7641CD866EA3B0D65F63` |
+| 补丁后（旧版，仅下载页） | `5992425A0ECD39ABB8A5FD8F96BCB5AE3BB5A132ABFB7641CD866EA3B0D65F63` |
+| 补丁后（本版，下载页 + 整合包，5982208 字节） | `B54BE96B4C43EB7AE3608BD034DC60463043EB59B806BD4C5B46891A8BE08447` |
 
 自查命令：
 
@@ -252,7 +268,8 @@ PCL 自动更新会用官方文件覆盖本补丁，下载功能会重新失效�
 | `restore-original.bat` | 双击 = 还原官方原版 |
 | `Patch-PCL.ps1` | 主脚本（实际逻辑） |
 | `tools/Mono.Cecil.dll` | .NET 元数据解析库（只读分析） |
-| `tools/patchcode.b64` | 补丁逻辑（C# 源码编码形式） |
+| `tools/patchcode.b64` | 下载页补丁逻辑（C# 源码编码形式） |
+| `tools/Rebuild-Modpack.ps1` | 整合包安装重建逻辑（动态定位 + 幂等） |
 
 ---
 
@@ -265,8 +282,9 @@ PCL 自动更新会用官方文件覆盖本补丁，下载功能会重新失效�
 因此采用直接改写 IL 字节的方式：
 
 1. 使用 Mono.Cecil **只读**分析，取得方法 RVA、元数据 token 与替换区间（全部动态推算）
-2. 在 PE 文件的 `.text` 段内原地等长替换字节
-3. 修改后重新解析校验，确认两处补丁均已生效
+2. 下载页：在 `.text` 段内原地等长替换字节
+3. 整合包：重建两个方法体写入新增 PE 节，重定向 MethodDef RVA，并重算异常处理表偏移
+4. 修改后重新用 Cecil 解析校验，确认下载页与整合包分发均已生效
 
 ---
 
